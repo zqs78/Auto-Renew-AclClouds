@@ -45,9 +45,10 @@ jobs:
         env:
           EMAIL: ${{ secrets.EMAIL }}
           PASSWORD: ${{ secrets.PASSWORD }}
-          COOKIE_VALUE: ${{ secrets.COOKIE_VALUE }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          IS_PROXY: "true"                         # 启用代理
+          S5_PROXY: "socks5://127.0.0.1:1080"      # sing-box 默认本地 SOCKS5 端口
         run: |
           xvfb-run --auto-servernum --server-args="-screen 0 1366x768x24" \
             python3 app.py
