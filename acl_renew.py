@@ -32,8 +32,16 @@ import requests
 
 BASE = "https://aclclouds.com"
 
-EMAIL = os.environ.get("ACL_EMAIL") or os.environ.get("EMAIL") or ""
-PASSWORD = os.environ.get("ACL_PASSWORD") or os.environ.get("PASSWORD") or ""
+def _pick_env(*names):
+    for n in names:
+        v = (os.environ.get(n) or "").strip()
+        if v:
+            return v, n
+    return "", ""
+
+
+EMAIL, EMAIL_SRC = _pick_env("ACL_EMAIL", "EMAIL", "ACL_USER", "USERNAME", "LOGIN", "ACL_ACCOUNT")
+PASSWORD, PASS_SRC = _pick_env("ACL_PASSWORD", "PASSWORD", "ACL_PASS", "PASS", "ACL_PWD")
 TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN") or ""
 TG_CHAT_ID = os.environ.get("TG_CHAT_ID") or ""
 NOTIFY_ALWAYS = (os.environ.get("NOTIFY_ALWAYS") or "true").lower() != "false"
@@ -235,8 +243,19 @@ def main():
     print("   ACLClouds 自动续期（接口直连）")
     print("#" * 25)
 
+    watched = ["ACL_EMAIL", "EMAIL", "ACL_USER", "USERNAME", "LOGIN", "ACL_ACCOUNT",
+               "ACL_PASSWORD", "PASSWORD", "ACL_PASS", "TG_BOT_TOKEN", "TG_CHAT_ID"]
+    print("🔎 环境变量：")
+    for n in watched:
+        v = os.environ.get(n)
+        print(f"   {n:<14} = {'空' if not v else str(len(v)) + ' 字符'}")
+    print(f"   → 取用：邮箱来自 {EMAIL_SRC or '无'}，密码来自 {PASS_SRC or '无'}")
+
     if not EMAIL or not PASSWORD:
-        send_tg("❌", "配置缺失", "未设置 ACL_EMAIL / ACL_PASSWORD")
+        print("❌ 没读到账号密码：ACL_EMAIL / ACL_PASSWORD（也接受 EMAIL / PASSWORD）为空。")
+        print("   请到 Settings → Secrets and variables → Actions → 【Secrets】标签页核对名称。")
+        send_tg("❌", "配置缺失",
+                "没读到账号密码，请在仓库 Secrets 里核对 ACL_EMAIL / ACL_PASSWORD")
         return 1
 
     proxy = (os.environ.get("PROXY_SERVER") or "").strip()
