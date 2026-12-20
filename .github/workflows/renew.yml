@@ -27,9 +27,13 @@ jobs:
     env:
       ACL_EMAIL: ${{ secrets.ACL_EMAIL }}
       ACL_PASSWORD: ${{ secrets.ACL_PASSWORD }}
+      # 兼容不带前缀的 Secret 名（EMAIL / PASSWORD），两种命名任选其一都能跑
+      EMAIL: ${{ secrets.EMAIL }}
+      PASSWORD: ${{ secrets.PASSWORD }}
       TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
       TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
       IS_PROXY: ${{ inputs.use_proxy && 'true' || 'false' }}
+      PYTHONUNBUFFERED: '1'
 
     steps:
     - uses: actions/checkout@v4
@@ -58,6 +62,17 @@ jobs:
       if: ${{ inputs.fast_first }}
       continue-on-error: true
       run: python acl_renew.py
+
+    # 账号密码没注入时直接报清楚的错误，别白装一堆浏览器依赖
+    - name: 🔍 检查账号密码是否注入
+      run: |
+        python - <<'PY'
+        import os
+        miss = [n for n in ("ACL_EMAIL", "ACL_PASSWORD") if not (os.environ.get(n) or "").strip()]
+        for n in miss:
+            print(f"::error::{n} 为空：请到 Settings → Secrets and variables → Actions → Secrets 标签页核对名称（不是 Variables 标签页）")
+        raise SystemExit(1 if miss else 0)
+        PY
 
     - name: 🧭 安装浏览器依赖
       if: ${{ !inputs.fast_first || steps.fast.outcome != 'success' }}
