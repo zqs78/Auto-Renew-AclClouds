@@ -360,34 +360,6 @@ def get_card_by_index(sb, idx):
         return cards[idx - 1]
     return None
 
-def wait_for_renew_result(sb, idx, timeout=30):
-    start_time = time.time()
-    while time.time() - start_time < timeout:
-        try:
-            success_modals = sb.driver.find_elements(
-                By.XPATH,
-                '//div[contains(@class, "modal") and contains(translate(., "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"), "successfully")]',
-            )
-            if any(modal.is_displayed() for modal in success_modals):
-                card = get_card_by_index(sb, idx)
-                return True, get_project_expiry(card) if card else '未知', 'success modal'
-
-            card = get_card_by_index(sb, idx)
-            if card:
-                renewal_note = get_renewal_available_note(card)
-                renew_buttons = find_renew_buttons(card)
-                if renewal_note and not renew_buttons:
-                    return True, get_project_expiry(card), renewal_note
-        except Exception as e:
-            print(f"检查续期结果时暂时失败: {e}")
-
-        sb.sleep(1)
-
-    card = get_card_by_index(sb, idx)
-    note = get_renewal_available_note(card) if card else ''
-    expiry = get_project_expiry(card) if card else '未知'
-    return False, expiry, note
-
 def get_renew_note(card):
     selectors = [
         '.projects-renew-note',
@@ -437,6 +409,8 @@ def has_renew_antibot_modal(sb):
         '//div[contains(., "Anti-bot confirmation")]',
         '//div[contains(., "Confirm you are human")]',
         '//div[contains(., "I am not a robot")]',
+        '//div[contains(., "Confirmation anti-robot")]',
+        '//div[contains(., "Confirmez que vous êtes humain")]',
     ]
     for selector in selectors:
         try:
@@ -753,28 +727,43 @@ def mask_email(email):
         masked_local = f"{local[:2]}****{local[-2:]}"
     return f"{masked_local}@{domain}"
 
-def build_success_message(project_name, old_expiry, new_expiry):
+def build_success_message(project_name, old_expiry, new_expiry, next_opens=''):
     masked_email = mask_email(EMAIL)
     lines = [
         "🇫🇷 Aclclouds 续期通知",
         "",
         "✅ 续期成功",
+        f"📦 服务: {project_name}",
         f"⏱️ 新过期时间: {new_expiry}",
+    ]
+    if next_opens and next_opens != '未知':
+        lines.append(f"🔄 下次可续期: {next_opens}")
+    lines.extend([
         f"👤 登录账户: {masked_email}",
         f"⏱️ 运行时间: {beijing_time_str()}",
-    ]
+    ])
     return "\n".join(lines)
 
-def build_not_yet_due_message(project_name, expiry):
+def build_not_yet_due_message(pending_services):
     masked_email = mask_email(EMAIL)
-    lines = [
-        "🇫🇷 Aclclouds 续期通知",
-        "",
-        "⏳ 未到续期时间",
-        f"⏱️ 当前过期时间: {expiry}",
+    lines = ["🇫🇷 Aclclouds 续期通知", ""]
+    if pending_services:
+        lines.append("⏳ 未到续期时间")
+        for service in pending_services:
+            name = service.get('name') or service_key(service) or '未知服务'
+            expiry = format_iso_beijing(service.get('expires_at')) or '未知'
+            opens = format_iso_beijing(service_opens_at(service)) or '未知'
+            lines.extend([
+                f"📦 服务: {name}",
+                f"⏱️ 当前过期时间: {expiry}",
+                f"🔄 可续期时间: {opens}",
+            ])
+    else:
+        lines.append("✅ 当前没有待续期的服务")
+    lines.extend([
         f"👤 登录账户: {masked_email}",
         f"⏱️ 运行时间: {beijing_time_str()}",
-    ]
+    ])
     return "\n".join(lines)
 
 def build_unconfirmed_message(project_name, old_expiry, new_expiry, result_note):
@@ -793,29 +782,27 @@ def build_unconfirmed_message(project_name, old_expiry, new_expiry, result_note)
     ])
     return "\n".join(lines)
 
-def handle_renew_antibot(sb, project_name):
+def handle_renew_antibot(sb, project_name, timeout=15):
     """Renew 后如果弹出 Anti-bot confirmation，则点击确认。"""
-    modal_selectors = [
-        '//div[contains(., "Anti-bot confirmation")]',
-        '//div[contains(., "Confirm you are human")]',
-        '//div[contains(., "I am not a robot")]',
-    ]
-
-    for selector in modal_selectors:
-        try:
-            sb.wait_for_element_visible(selector, timeout=5)
+    start_time = time.time()
+    while time.time() - start_time < timeout:
+        if has_renew_antibot_modal(sb):
             print(f"[{project_name}] 检测到续期人机验证窗口")
             return click_captcha_checkbox(sb, '续期人机验证', timeout=5)
-        except Exception:
-            continue
+        sb.sleep(0.5)
 
     print(f"[{project_name}] 未检测到续期人机验证窗口，继续等待续期结果")
     return False
 
 def cancel_renew_antibot_dialog(sb):
     """Cap 验证失败时点击续期弹窗里的 Cancel 关闭弹窗。"""
-    for selector in ['//div[@role="dialog"]//button[normalize-space(.)="Cancel"]',
-                     '//button[normalize-space(.)="Cancel"]']:
+    selectors = [
+        '//div[@role="dialog"]//button[normalize-space(.)="Cancel"]',
+        '//div[@role="dialog"]//button[normalize-space(.)="Annuler"]',
+        '//button[normalize-space(.)="Cancel"]',
+        '//button[normalize-space(.)="Annuler"]',
+    ]
+    for selector in selectors:
         try:
             buttons = [b for b in sb.driver.find_elements(By.XPATH, selector) if b.is_displayed()]
             if buttons:
@@ -870,92 +857,271 @@ def close_notifications_popup(sb, label='通知弹窗', timeout=8):
     print(f"{label} 未找到可点击的关闭按钮。")
     return False
 
-def find_dashboard_renew_buttons(sb):
-    """找 dashboard 首页 Upcoming renewals 表格里可点击的 Renew 按钮。"""
-    buttons = []
-    for btn in sb.driver.find_elements(By.XPATH, '//button[normalize-space(.)="Renew"]'):
+# ==========================================================================
+# 新版面板（2026-12 起）：
+#   - dashboard 用 “Pending renewals” 列表展示待续期服务；
+#   - My services 页面的服务行带 data-service-id，续期按钮带 data-renew-action；
+#   - 站点自身接口 /api/client 返回精确的 expires_at 和 renewal.opens_at。
+# 续期成功后按钮位置会从 “Renew” 变成 “Renewable from <时间>”，
+# 同时接口里的 expires_at / renewal.opens_at 会更新，以此判断续期是否成功。
+# ==========================================================================
+
+def fetch_client_services(sb):
+    """读取站点自身的 /api/client 接口，返回服务列表；失败返回 None。"""
+    try:
+        result = sb.driver.execute_async_script(
+            '''
+            const done = arguments[arguments.length - 1];
+            fetch('/api/client', {credentials: 'same-origin', headers: {'Accept': 'application/json'}})
+              .then(r => r.json().then(data => done({ok: r.ok, status: r.status, data: data})))
+              .catch(e => done({ok: false, status: -1, error: String(e)}));
+            '''
+        )
+    except Exception as e:
+        print(f"读取服务列表失败: {e}")
+        return None
+
+    if not isinstance(result, dict) or not result.get('ok'):
+        print(f"读取服务列表失败: {result}")
+        return None
+
+    items = (result.get('data') or {}).get('data') or []
+    services = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        attrs = item.get('attributes')
+        services.append(attrs if isinstance(attrs, dict) else item)
+    return services
+
+def service_key(service):
+    return str(service.get('identifier') or service.get('uuid') or service.get('id') or service.get('name') or '')
+
+def service_is_suspended(service):
+    status = str(service.get('status') or '').lower()
+    return bool(service.get('is_suspended')) or bool(service.get('suspended_at')) or status == 'suspended'
+
+def service_can_renew(service):
+    # 以站点接口的 can_renew 为准；suspended 的服务是否可续期也由该字段决定
+    return bool(service.get('can_renew'))
+
+def service_opens_at(service):
+    renewal = service.get('renewal') or {}
+    return renewal.get('opens_at') or service.get('renew_opens_at') or ''
+
+def service_auto_renew(service):
+    renewal = service.get('renewal') or {}
+    return bool(renewal.get('auto'))
+
+def parse_iso_datetime(value):
+    try:
+        text = str(value).replace('Z', '+00:00')
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except Exception:
+        return None
+
+def format_iso_beijing(value):
+    """把接口返回的 ISO 时间转换为北京时间字符串。"""
+    dt = parse_iso_datetime(value)
+    if dt is None:
+        return str(value) if value else ''
+    try:
+        tz = ZoneInfo('Asia/Shanghai')
+    except Exception:
+        tz = timezone(timedelta(hours=8))
+    return dt.astimezone(tz).strftime('%Y-%m-%d %H:%M:%S')
+
+def is_future_iso(value):
+    dt = parse_iso_datetime(value)
+    return bool(dt) and dt > datetime.now(timezone.utc)
+
+def iso_equal(first, second):
+    first_dt = parse_iso_datetime(first)
+    second_dt = parse_iso_datetime(second)
+    if first_dt is not None and second_dt is not None:
+        return first_dt == second_dt
+    return str(first) == str(second)
+
+def service_expiring_within(service, days=7):
+    dt = parse_iso_datetime(service.get('expires_at'))
+    if dt is None:
+        return False
+    delta = dt - datetime.now(timezone.utc)
+    return timedelta(0) <= delta <= timedelta(days=days)
+
+def find_service_row(sb, service):
+    """在 My services 页面按 data-service-id 定位服务行。"""
+    key = service_key(service)
+    if key:
         try:
+            for row in sb.driver.find_elements(By.CSS_SELECTOR, f'li[data-service-id="{key}"]'):
+                if row.is_displayed():
+                    return row
+        except Exception:
+            pass
+
+    name = (service.get('name') or '').strip()
+    if name:
+        try:
+            for row in sb.driver.find_elements(By.CSS_SELECTOR, 'li[data-service-id]'):
+                try:
+                    row_name = row.find_element(By.CSS_SELECTOR, 'h3').text.strip()
+                except Exception:
+                    row_name = ''
+                if row_name == name and row.is_displayed():
+                    return row
+        except Exception:
+            pass
+    return None
+
+def wait_for_service_row(sb, service, timeout=20):
+    start_time = time.time()
+    while time.time() - start_time < timeout:
+        row = find_service_row(sb, service)
+        if row is not None:
+            return row
+        sb.sleep(1)
+    return None
+
+def find_row_renew_button(row):
+    """在服务行里找可点击的 Renew 按钮（data-renew-action=renew）。"""
+    if row is None:
+        return None
+
+    try:
+        for btn in row.find_elements(By.CSS_SELECTOR, 'button[data-renew-action="renew"]'):
             if btn.is_displayed() and btn.is_enabled():
-                buttons.append(btn)
+                return btn
+    except Exception:
+        pass
+
+    # 兼容旧版/其他语言：按按钮文案兜底
+    try:
+        for btn in row.find_elements(By.CSS_SELECTOR, '.hp-renew-action button'):
+            if not btn.is_displayed() or not btn.is_enabled():
+                continue
+            text = (btn.text or '').strip().lower()
+            if 'renew' in text or 'renouvel' in text:
+                return btn
+    except Exception:
+        pass
+    return None
+
+def get_row_renewal_info(row):
+    """读取服务行里的过期时间、剩余时间和续期按钮状态。"""
+    info = {'name': '', 'expires_text': '', 'count_text': '', 'note': '', 'action_text': '', 'action_kind': ''}
+    if row is None:
+        return info
+    for field, selector in (
+        ('name', 'h3'),
+        ('expires_text', '.hp-renew-date span'),
+        ('count_text', '.hp-renew-count'),
+        ('note', '.hp-renew-note'),
+    ):
+        try:
+            info[field] = row.find_element(By.CSS_SELECTOR, selector).text.strip()
         except Exception:
             continue
-    return buttons
+    try:
+        btn = row.find_element(By.CSS_SELECTOR, '.hp-renew-action button')
+        info['action_text'] = btn.text.strip()
+        info['action_kind'] = btn.get_attribute('data-renew-action') or ''
+    except Exception:
+        pass
+    return info
 
-def get_dashboard_row_info(sb, renew_button):
-    """向上定位包含该 Renew 按钮的续期行（含 data-label 单元格），返回整行文本。"""
-    return sb.driver.execute_script(
-        '''
-        let node = arguments[0];
-        for (let i = 0; i < 10 && node; i += 1, node = node.parentElement) {
-          if (node.querySelector && node.querySelector('[data-label="ID"]') && node.querySelector('[data-label="Renewal"]')) {
-            return node.innerText || '';
-          }
-        }
-        return '';
-        ''',
-        renew_button,
-    )
+def get_renew_ui_message(sb):
+    """读取页面上的续期结果提示，返回 (text, is_error)。"""
+    try:
+        for elem in sb.driver.find_elements(By.CSS_SELECTOR, '.hp-renew-msg'):
+            if elem.is_displayed():
+                cls = elem.get_attribute('class') or ''
+                return elem.text.strip(), 'hp-renew-msg--error' in cls
+    except Exception:
+        pass
+    return '', False
 
-def parse_dashboard_row(row_text):
-    """从 Upcoming renewals 行文本解析服务名、服务ID和当前过期时间。"""
-    lines = [line.strip() for line in (row_text or '').splitlines() if line.strip()]
-    service_id = lines[0] if lines else ''
-    project_name = lines[1] if len(lines) > 1 else (service_id or '未知服务')
-    old_expiry = extract_date_like(row_text) or '未知'
-    return project_name, service_id, old_expiry
+def wait_for_renew_result(sb, service, old_expires_at, timeout=60):
+    """点击 Renew 后等待续期结果。
 
-def wait_for_dashboard_renew_result(sb, service_id, old_expiry, timeout=40):
-    """等待 dashboard 续期结果：Cap 弹窗关闭且服务离开续期列表即视为成功。"""
+    续期成功后站点会更新服务的 expires_at / renewal.opens_at，并把按钮上的
+    “Renew” 换成 “Renewable from ...”。返回 (success, new_expiry, next_opens, note)。
+    """
+    key = service_key(service)
+    old_opens_at = service_opens_at(service)
     start_time = time.time()
     note = ''
+    current = dict(service)
+
+    # 记录点击前的按钮状态，只有 “Renew -> Renewable from ...” 的变化才算成功
+    initial_row = find_service_row(sb, service)
+    initial_action_kind = get_row_renewal_info(initial_row).get('action_kind') or ''
+
     while time.time() - start_time < timeout:
+        ui_text, ui_error = get_renew_ui_message(sb)
+        if ui_text:
+            note = ui_text
+
+        url = ''
         try:
-            body_text = sb.driver.find_element(By.TAG_NAME, 'body').text or ''
+            url = sb.get_current_url()
+        except Exception:
+            pass
+        if '/checkout' in url or 'bot-offer' in url:
+            return (
+                False,
+                format_iso_beijing(current.get('expires_at')) or '未知',
+                format_iso_beijing(service_opens_at(current)) or '未知',
+                '续期需要付款，已跳转到结算页面',
+            )
 
-            if has_renew_antibot_modal(sb):
-                note = 'Cap 验证弹窗尚未关闭'
-            elif 'No renewal is currently available' in body_text:
-                return True, '续期列表已清空'
-            elif service_id and service_id not in body_text:
-                return True, '服务已从续期列表移除'
-            else:
-                renewing = [b for b in sb.driver.find_elements(
-                    By.XPATH, '//button[contains(normalize-space(.), "Renewing")]') if b.is_displayed()]
-                if renewing:
-                    note = 'Renew 处理中...'
-                elif find_dashboard_renew_buttons(sb):
-                    new_date = extract_date_like(body_text)
-                    if new_date and old_expiry != '未知' and new_date != old_expiry:
-                        return True, f'续期日期已更新: {new_date}'
-                    note = 'Renew 按钮仍在，等待结果...'
-                else:
-                    return True, 'Renew 按钮已消失'
-        except Exception as e:
-            note = f'检查续期结果时暂时失败: {e}'
-        sb.sleep(1)
-    return False, note or '等待续期结果超时'
+        services = fetch_client_services(sb)
+        if services is not None:
+            found = None
+            for svc in services:
+                if service_key(svc) == key:
+                    found = svc
+                    break
 
-def fetch_new_expiry_from_projects(sb, service_id, timeout=30):
-    """续期成功后到 My services 页面读取该服务最新的过期时间。"""
-    if not service_id:
-        return '未知'
-    try:
-        sb.open(PROJECTS_URL)
-        sb.wait_for_ready_state_complete()
-        sb.sleep(3)
-        xpath = f'//article[contains(normalize-space(.), "{service_id}")]'
-        start_time = time.time()
-        while time.time() - start_time < timeout:
-            rows = [r for r in sb.driver.find_elements(By.XPATH, xpath) if r.is_displayed()]
-            if rows:
-                date_text = extract_date_like(element_text(rows[0]))
-                if date_text:
-                    return date_text
-            sb.sleep(1)
-        print(f"未在 My services 页面找到服务 {service_id} 的过期时间。")
-    except Exception as e:
-        print(f"读取新过期时间失败: {e}")
-    return '未知'
+            if found is None:
+                return True, '未知', '未知', '服务已从列表移除'
+
+            current = found
+            new_expires_at = current.get('expires_at') or ''
+            new_opens_at = service_opens_at(current)
+            can_renew_now = service_can_renew(current)
+
+            if old_expires_at and new_expires_at and not iso_equal(old_expires_at, new_expires_at):
+                return True, format_iso_beijing(new_expires_at), format_iso_beijing(new_opens_at) or '未知', note or '过期时间已更新'
+            if not can_renew_now and new_opens_at and is_future_iso(new_opens_at) and not iso_equal(old_opens_at, new_opens_at):
+                return True, format_iso_beijing(new_expires_at) or '未知', format_iso_beijing(new_opens_at) or '未知', note or '续期完成'
+            if ui_text and not ui_error and re.search(r'renewed|renouvel', ui_text, re.I):
+                return True, format_iso_beijing(new_expires_at) or '未知', format_iso_beijing(new_opens_at) or '未知', ui_text
+
+        else:
+            # 接口暂时读不到时，用页面按钮状态兜底：Renew -> Renewable from ...
+            row = find_service_row(sb, current)
+            if row is not None:
+                info = get_row_renewal_info(row)
+                if (
+                    initial_action_kind == 'renew'
+                    and info.get('action_kind') == 'opens'
+                    and info.get('action_text')
+                ):
+                    opens_text = info['action_text']
+                    return True, '未知', opens_text, opens_text
+
+        sb.sleep(2)
+
+    return (
+        False,
+        format_iso_beijing(current.get('expires_at')) or '未知',
+        format_iso_beijing(service_opens_at(current)) or '未知',
+        note or '等待续期结果超时',
+    )
 
 def js_set_input_value(sb, selector, value):
     sb.execute_script(
@@ -1009,11 +1175,12 @@ def login(sb, email, password):
     if not fill_input(sb, '#password', password, '密码'):
         print("⚠️ 密码仍未能正确填入。")
 
-    # ---- 验证码（2026-10 改版：Cap 组件，点击复选框后等 5 秒检查绿色对勾）----
-    captcha_ok = click_captcha_checkbox(sb, '登录验证码', timeout=15)
-    if not captcha_ok:
-        print("⚠️ 登录验证码未完成，暂不点击登录按钮，避免直接提交。")
-        return False
+    ######## 已移除验证码
+    # # ---- 验证码（2026-10 改版：Cap 组件，点击复选框后等 5 秒检查绿色对勾）----
+    # captcha_ok = click_captcha_checkbox(sb, '登录验证码', timeout=15)
+    # if not captcha_ok:
+    #     print("⚠️ 登录验证码未完成，暂不点击登录按钮，避免直接提交。")
+    #     return False
 
     sb.sleep(2)
 
@@ -1117,65 +1284,131 @@ def main():
             send_telegram("⚠️ 未能确认登录状态，请检查账号密码配置。")
             return
 
-        # 2. 进入 dashboard 首页
+        # 2. 进入 dashboard 首页，关闭登录后的 Notifications 通知弹窗
         sb.open(DASHBOARD_URL)
         sb.wait_for_ready_state_complete()
         time.sleep(3)
-
-        # 3. 关闭登录后的 Notifications 通知弹窗（如有，点 Dismiss 即可）
         close_notifications_popup(sb)
 
-        # 4. 逐个点击 Upcoming renewals 里的 Renew 按钮并完成 Cap 人机验证
+        # 3. 读取服务列表：/api/client 返回精确的 expires_at 与 renewal.opens_at
+        services = fetch_client_services(sb)
+        if services is None:
+            print("❌ 无法通过 /api/client 读取服务列表。")
+            log_projects_page_diagnostics(sb)
+            send_telegram("⚠️ 无法读取服务列表，请检查登录状态或页面接口。")
+            return
+
+        renewable = [service for service in services if service_can_renew(service)]
+        pending = [
+            service for service in services
+            if not service_can_renew(service)
+            and not service_is_suspended(service)
+            and not service_auto_renew(service)
+            and service_opens_at(service)
+            and is_future_iso(service_opens_at(service))
+            and service_expiring_within(service, days=7)
+        ]
+
+        # 4. 有可续期服务时，到 My services 页面逐个点击 Renew 并完成 Cap 人机验证
         processed = 0
+        attempted = set()
         max_services = 10  # 防止异常页面导致死循环
+
+        if renewable:
+            sb.open(PROJECTS_URL)
+            sb.wait_for_ready_state_complete()
+            time.sleep(4)
+            close_notifications_popup(sb)
+
         while processed < max_services:
-            renew_buttons = find_dashboard_renew_buttons(sb)
-            if not renew_buttons:
+            latest_services = fetch_client_services(sb)
+            if latest_services is None:
                 break
 
-            row_text = get_dashboard_row_info(sb, renew_buttons[0])
-            project_name, service_id, old_expiry = parse_dashboard_row(row_text)
-            print(f"[{project_name}] 当前过期: {old_expiry}（服务ID: {service_id or '未知'}）")
+            candidates = [
+                service for service in latest_services
+                if service_can_renew(service) and service_key(service) not in attempted
+            ]
+            if not candidates:
+                break
+
+            service = candidates[0]
+            key = service_key(service)
+            attempted.add(key)
+            project_name = service.get('name') or key or '未知服务'
+            old_expires_at = service.get('expires_at') or ''
+            old_expiry = format_iso_beijing(old_expires_at) or '未知'
+            print(f"[{project_name}] 当前过期: {old_expiry}（服务ID: {key or '未知'}）")
+
+            row = wait_for_service_row(sb, service, timeout=20)
+            button = find_row_renew_button(row)
+            if button is None:
+                print(f"[{project_name}] 未找到 Renew 按钮，刷新页面重试。")
+                sb.open(PROJECTS_URL)
+                sb.wait_for_ready_state_complete()
+                time.sleep(4)
+                close_notifications_popup(sb)
+                row = wait_for_service_row(sb, service, timeout=20)
+                button = find_row_renew_button(row)
+
+            if button is None:
+                print(f"[{project_name}] 页面上没有可点击的 Renew 按钮，跳过。")
+                send_telegram(f"⚠️ {project_name} 显示可续期，但页面上找不到 Renew 按钮。")
+                processed += 1
+                continue
 
             try:
-                safe_click_element(sb, renew_buttons[0], f"[{project_name}] Renew按钮")
+                clicked = safe_click_element(sb, button, f"[{project_name}] Renew按钮")
+                if not clicked:
+                    print(f"[{project_name}] 首次点击失败，重新定位按钮重试。")
+                    row = find_service_row(sb, service)
+                    button = find_row_renew_button(row)
+                    if button is not None:
+                        safe_click_element(sb, button, f"[{project_name}] Renew按钮(重试)")
                 print(f"[{project_name}] 点击 Renew...")
                 captcha_ok = handle_renew_antibot(sb, project_name)
                 if not captcha_ok:
-                    print(f"[{project_name}] Cap 验证未完成，尝试点击 Cancel 关闭弹窗。")
+                    print(f"[{project_name}] 未检测到 Cap 验证弹窗，继续等待续期结果。")
                     cancel_renew_antibot_dialog(sb)
 
-                success, result_note = wait_for_dashboard_renew_result(sb, service_id, old_expiry, timeout=40)
+                success, new_expiry, next_opens, result_note = wait_for_renew_result(
+                    sb, service, old_expires_at, timeout=60
+                )
                 if success:
-                    new_expiry = fetch_new_expiry_from_projects(sb, service_id)
-                    print(f"续期成功！状态: {result_note}，新过期: {new_expiry}")
-                    send_telegram(build_success_message(project_name, old_expiry, new_expiry))
-                    # 回到 dashboard 继续处理剩余服务
-                    sb.open(DASHBOARD_URL)
-                    sb.wait_for_ready_state_complete()
-                    time.sleep(2)
+                    print(f"续期成功！状态: {result_note}，新过期: {new_expiry}，下次可续期: {next_opens}")
+                    send_telegram(build_success_message(project_name, old_expiry, new_expiry, next_opens))
                 else:
                     print(f"续期状态未确认: {result_note}")
-                    send_telegram(build_unconfirmed_message(project_name, old_expiry, old_expiry, result_note))
+                    send_telegram(build_unconfirmed_message(project_name, old_expiry, new_expiry, result_note))
             except Exception as e:
                 print(f"处理 [{project_name}] 出错: {e}")
                 send_telegram(f"🇫🇷 Aclclouds 续期通知\n\n⚠️ 处理出错: {str(e)}")
 
             processed += 1
 
+            # 回到 My services 页面，准备处理下一个服务
+            sb.open(PROJECTS_URL)
+            sb.wait_for_ready_state_complete()
+            time.sleep(3)
+            close_notifications_popup(sb)
+
         if processed == 0:
-            body_text = ''
-            try:
-                body_text = sb.driver.find_element(By.TAG_NAME, 'body').text
-            except Exception:
-                pass
-            if 'No renewal is currently available' in body_text:
-                print("当前没有可续期的服务。")
-                send_telegram(build_not_yet_due_message('（无待续期服务）', 'No renewal is currently available'))
-            else:
-                print("❌ 未在 dashboard 找到 Renew 按钮。")
+            if renewable:
+                print("❌ 检测到可续期服务，但未能完成续期流程。")
                 log_projects_page_diagnostics(sb)
-                send_telegram("⚠️ 未在 dashboard 找到 Renew 按钮，请检查页面结构。")
+                send_telegram("⚠️ 检测到可续期服务，但未能完成续期流程，请检查页面。")
+            else:
+                if pending:
+                    print("当前没有可续期的服务，以下服务未到续期时间：")
+                    for service in pending:
+                        name = service.get('name') or service_key(service) or '未知服务'
+                        print(
+                            f"[{name}] 当前过期: {format_iso_beijing(service.get('expires_at')) or '未知'}"
+                            f"，可续期时间: {format_iso_beijing(service_opens_at(service)) or '未知'}"
+                        )
+                else:
+                    print("当前没有可续期的服务。")
+                send_telegram(build_not_yet_due_message(pending))
 
         print("所有项目处理完成。")
 
