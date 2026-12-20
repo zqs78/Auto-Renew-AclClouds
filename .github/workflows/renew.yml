@@ -1,69 +1,105 @@
-name: Auto-Renew-ACL
+name: ACLClouds Auto Renew
+
 on:
-  workflow_dispatch:
   schedule:
-    - cron: '0 23 */3 * *' # 每隔3天 12点(UTC 2点) 运行
+  # 每天 22:30 UTC = 次日 06:30 北京时间（主跑）
+  - cron: '30 22 * * *'
+  # 每天 08:30 UTC = 16:30 北京时间（第二枪，防止一次失败就断档）
+  - cron: '30 8 * * *'
+  workflow_dispatch: # 允许手动触发
+    inputs:
+      fast_first:
+        description: '先用接口直连快通道（默认关：站点人机校验只在真浏览器里静默通过）'
+        type: boolean
+        default: false
+      use_proxy:
+        description: '挂载代理（需配置 NODE_LINK secret）'
+        type: boolean
+        default: false
 
 jobs:
-  Renew-acl:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+  renew:
+    runs-on: ubuntu-latest
     permissions:
       contents: write
       actions: write
-    steps:
-      - name: 📥 下载代码
-        uses: actions/checkout@v6
-      - name: 🐍 设置 Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: '3.11'
-          
-      - name: 🛠️ 安装系统依赖
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            xvfb \
-            x11-utils \
-            xdotool \
-            scrot \
-            fonts-noto-cjk
-            
-      - name: 🐍 安装 Python 依赖
-        run: |
-          pip install seleniumbase aiohttp requests
-          seleniumbase install chromedriver
 
-      - name: 🌐 设置sing-box代理转发
-        continue-on-error: true
-        env:
-          NODE_LINK: ${{ secrets.NODE_LINK }}
-        run: |
-          bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
-          
-      - name: 🚀 运行续期脚本
-        env:
-          EMAIL: ${{ secrets.EMAIL }}
-          PASSWORD: ${{ secrets.PASSWORD }}
-          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
-          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          IS_PROXY: "true"                         # 启用代理
-          S5_PROXY: "socks5://127.0.0.1:1080"      # sing-box 默认本地 SOCKS5 端口
-        run: |
-          xvfb-run --auto-servernum --server-args="-screen 0 1366x768x24" \
-            python3 app.py
-          
-      - name: 🧹 清理旧的工作流运行记录
-        if: always()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          runs=$(gh run list --workflow="${{ github.workflow }}" --limit=100 --json databaseId --jq '.[].databaseId')
-          count=0
-          for run_id in $runs; do
-            count=$((count + 1))
-            if [ $count -gt 1 ]; then
-              echo "删除运行记录: $run_id"
-              gh run delete $run_id || true
-            fi
-          done
+    env:
+      ACL_EMAIL: ${{ secrets.ACL_EMAIL }}
+      ACL_PASSWORD: ${{ secrets.ACL_PASSWORD }}
+      TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+      TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+      IS_PROXY: ${{ inputs.use_proxy && 'true' || 'false' }}
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: ⚙ 设置 Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+
+    - name: 🛠️ 安装 Python 依赖
+      run: |
+        python -m pip install --upgrade pip
+        pip install requests seleniumbase
+
+    - name: 🔗 挂载代理（可选）
+      if: ${{ inputs.use_proxy }}
+      continue-on-error: true
+      env:
+        NODE_LINK: ${{ secrets.NODE_LINK }}
+      run: |
+        bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
+
+    # 可选：接口快通道。站点的人机校验在机房 IP 上几乎必定要求点图，失败很正常
+    - name: ⚡ 续期（接口快通道，可选）
+      id: fast
+      if: ${{ inputs.fast_first }}
+      continue-on-error: true
+      run: python acl_renew.py
+
+    - name: 🧭 安装浏览器依赖
+      if: ${{ !inputs.fast_first || steps.fast.outcome != 'success' }}
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk
+        seleniumbase install chromedriver
+
+    - name: 🖥️ 续期（真实浏览器）
+      if: ${{ !inputs.fast_first || steps.fast.outcome != 'success' }}
+      run: |
+        xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" \
+          python acl_renew_browser.py
+
+    # 更新时间到 time.txt，避免长期无提交导致工作流被自动暂停
+    - name: 🕒 更新运行时间
+      if: always()
+      continue-on-error: true
+      run: |
+        git config user.name "github-actions[bot]"
+        git config user.email "github-actions[bot]@users.noreply.github.com"
+        echo "$(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')" > time.txt
+        git add time.txt
+        if git diff --cached --quiet; then
+          echo "No need to commit"
+        else
+          git commit -m "⏱️ Auto Update by Github Actions $(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')"
+          git push origin HEAD
+        fi
+
+    - name: 🧹 清理旧的工作流运行记录
+      if: always()
+      continue-on-error: true
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        runs=$(gh run list --workflow="${{ github.workflow }}" --limit=100 --json databaseId --jq '.[].databaseId')
+        count=0
+        for run_id in $runs; do
+          count=$((count + 1))
+          if [ $count -gt 1 ]; then
+            echo "删除运行记录: $run_id"
+            gh run delete $run_id || true
+          fi
+        done
